@@ -32,26 +32,45 @@ jobs:
         shell: bash
         run: |
           set -e
-          mkdir -p _project
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
 
-          mapfile -t zips < <(
-            find . -maxdepth 3 -type f -iname "*.zip" \
-            ! -path "./_project/*"
-          )
+          zips = [
+              p for p in Path(".").glob("*.zip")
+              if p.is_file()
+          ]
 
-          if [ "${#zips[@]}" -gt 1 ]; then
-            echo "ERROR: Multiple ZIP files found:"
-            printf '%s\n' "${zips[@]}"
-            exit 1
-          fi
+          if len(zips) != 1:
+              raise SystemExit(
+                  f"Expected exactly one ZIP in repository root, found: {zips}"
+              )
 
-          if [ "${#zips[@]}" -eq 1 ]; then
-            echo "Extracting: ${zips[0]}"
-            unzip -q "${zips[0]}" -d _project
-          else
-            echo "No ZIP found. Using repository files."
-            cp -a . _project/source
-          fi
+          target = Path("_project")
+          target.mkdir(exist_ok=True)
+
+          with zipfile.ZipFile(zips[0]) as archive:
+              for item in archive.infolist():
+                  name = item.filename
+
+                  if name.startswith("/") or ".." in Path(name).parts:
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+
+                  destination = target / name
+
+                  if item.is_dir():
+                      destination.mkdir(parents=True, exist_ok=True)
+                      destination.chmod(0o755)
+                  else:
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      with archive.open(item) as source:
+                          destination.write_bytes(source.read())
+                      destination.chmod(0o644)
+
+          print(f"Extracted: {zips[0]}")
+          PY
+
+          chmod -R u+rwX _project
 
       - name: Locate Gradle project
         shell: bash
@@ -59,12 +78,12 @@ jobs:
           set -e
 
           mapfile -t wrappers < <(
-            find _project -type f -name gradlew \
-            -not -path "*/.gradle/*"
+            find _project -type f -name gradlew
           )
 
           if [ "${#wrappers[@]}" -ne 1 ]; then
-            echo "Expected one Gradle wrapper, found ${#wrappers[@]}"
+            echo "Expected exactly one gradlew."
+            echo "Found: ${#wrappers[@]}"
             find _project \( -name gradlew -o -name build.gradle -o -name build.gradle.kts \)
             exit 1
           fi
@@ -72,21 +91,29 @@ jobs:
           PROJECT="$(dirname "${wrappers[0]}")"
 
           if [ ! -f "$PROJECT/build.gradle" ] && [ ! -f "$PROJECT/build.gradle.kts" ]; then
-            echo "Gradle build file is missing!"
+            echo "Gradle build file missing!"
             exit 1
           fi
 
           echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT"
+          echo "Project: $PROJECT"
 
-      - name: Verify source files
+      - name: Verify project files
         shell: bash
         run: |
-          echo "Checking project files..."
-          find "$PROJECT" -name "ShaderUniformLayout.java" -print
-          find "$PROJECT" -name "BufferBuilderMixin.java" -print
+          set -e
+          chmod -R u+rwX "$PROJECT"
 
-      - name: Grant permission
+          echo "Checking ShaderUniformLayout:"
+          find "$PROJECT" -type f -name "ShaderUniformLayout.java" -print
+
+          echo "Checking BufferBuilderMixin:"
+          find "$PROJECT" -type f -name "BufferBuilderMixin.java" -print
+
+          echo "Checking Gradle files:"
+          ls -la "$PROJECT"
+
+      - name: Grant Gradle permission
         run: chmod +x "$PROJECT/gradlew"
 
       - name: Check Java and Gradle
@@ -105,6 +132,11 @@ jobs:
           set -e
           mkdir -p release
 
+          if [ ! -d "$PROJECT/build/libs" ]; then
+            echo "Build output directory not found!"
+            exit 1
+          fi
+
           find "$PROJECT/build/libs" -maxdepth 1 -type f \
             -name "*.jar" \
             ! -name "*-sources.jar" \
@@ -112,10 +144,11 @@ jobs:
             -exec cp {} release/ \;
 
           if [ -z "$(ls -A release)" ]; then
-            echo "ERROR: No JAR generated!"
+            echo "No JAR generated!"
             exit 1
           fi
 
+          echo "Generated JAR files:"
           ls -lh release/
 
       - name: Upload JAR
