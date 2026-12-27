@@ -1,0 +1,143 @@
+name: Build QuickClient
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate and Extract Project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for source ZIP..."
+
+          mapfile -t ZIPS < <(
+            find . -maxdepth 2 -type f -name '*.zip' \
+              ! -path './.git/*' \
+              ! -path './_project/*' | sort
+          )
+
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            echo "No ZIP found. Using repository sources."
+            mkdir -p _project
+            shopt -s dotglob
+            for f in *; do
+              [ "$f" = "_project" ] && continue
+              [ "$f" = ".git" ] && continue
+              cp -r "$f" _project/
+            done
+          elif [ "${#ZIPS[@]}" -eq 1 ]; then
+            echo "Using: ${ZIPS[0]}"
+            rm -rf _project
+            mkdir -p _project
+            unzip -q -o "${ZIPS[0]}" -d _project
+          else
+            echo "ERROR: Multiple ZIP files found:"
+            printf '%s\n' "${ZIPS[@]}"
+            echo "Keep only the intended source ZIP in the repository."
+            exit 1
+          fi
+
+          chmod -R u+rwX _project
+
+          mapfile -t WRAPPERS < <(
+            find _project -type f -name gradlew
+          )
+
+          if [ "${#WRAPPERS[@]}" -ne 1 ]; then
+            echo "Expected exactly one gradlew, found ${#WRAPPERS[@]}"
+            printf '%s\n' "${WRAPPERS[@]}"
+            exit 1
+          fi
+
+          PROJECT=$(dirname "${WRAPPERS[0]}")
+
+          if [ ! -f "$PROJECT/build.gradle" ] &&
+             [ ! -f "$PROJECT/build.gradle.kts" ]; then
+            echo "Gradle build file missing in $PROJECT"
+            exit 1
+          fi
+
+          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
+          echo "Project root: $PROJECT"
+
+      - name: Verify ShaderUniformLayout
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking ShaderUniformLayout.java..."
+
+          FILE=$(find "$PROJECT" -type f \
+            -name ShaderUniformLayout.java | head -n 1)
+
+          if [ -z "$FILE" ]; then
+            echo "ERROR: ShaderUniformLayout.java is missing!"
+            echo "Files under sg/ec:"
+            find "$PROJECT" -path '*/sg/ec/*' -type f || true
+            exit 1
+          fi
+
+          echo "Found: $FILE"
+
+          grep -n "class ShaderUniformLayout" "$FILE" || true
+          grep -n "Nested220" "$FILE" || true
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Wrapper
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+      - name: Build
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          ./gradlew clean build --no-daemon --stacktrace
+
+      - name: Prepare Release Files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+
+          find "${PROJECT}/build/libs" \
+            -maxdepth 1 -type f -name '*.jar' \
+            ! -name '*-sources.jar' \
+            ! -name '*-dev.jar' \
+            -exec cp {} release-files/ \;
+
+          if [ -z "$(ls -A release-files)" ]; then
+            echo "No JAR files found!"
+            exit 1
+          fi
+
+          ls -lh release-files
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: QuickClient v1.0.${{ github.run_number }}
+          generate_release_notes: true
+          files: release-files/*.jar
