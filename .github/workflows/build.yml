@@ -2,9 +2,11 @@
 name: Build QuickClient
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
@@ -22,86 +24,95 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-          cache: gradle
 
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y unzip
 
-      - name: Extract project ZIP
+      - name: Extract project
         shell: bash
         run: |
           set -e
           mkdir -p _project
 
-          mapfile -t zips < <(find . -maxdepth 2 -type f -iname "*.zip" \
-            ! -path "./_project/*")
+          mapfile -t zips < <(
+            find . -maxdepth 3 -type f -iname "*.zip" \
+            ! -path "./_project/*"
+          )
 
           if [ "${#zips[@]}" -gt 1 ]; then
-            echo "ERROR: More than one ZIP found:"
+            echo "ERROR: Multiple ZIP files found:"
             printf '%s\n' "${zips[@]}"
             exit 1
           fi
 
           if [ "${#zips[@]}" -eq 1 ]; then
+            echo "Extracting: ${zips[0]}"
             unzip -q "${zips[0]}" -d _project
           else
-            echo "No ZIP found. Using repository source."
+            echo "No ZIP found. Using repository files."
             cp -a . _project/source
           fi
 
-      - name: Find Gradle project
+      - name: Locate Gradle project
         shell: bash
         run: |
           set -e
+
           mapfile -t wrappers < <(
             find _project -type f -name gradlew \
             -not -path "*/.gradle/*"
           )
 
           if [ "${#wrappers[@]}" -ne 1 ]; then
-            echo "Expected exactly one gradlew, found ${#wrappers[@]}"
-            find _project -name gradlew -o -name build.gradle -o -name build.gradle.kts
+            echo "Expected one Gradle wrapper, found ${#wrappers[@]}"
+            find _project \( -name gradlew -o -name build.gradle -o -name build.gradle.kts \)
             exit 1
           fi
 
           PROJECT="$(dirname "${wrappers[0]}")"
+
+          if [ ! -f "$PROJECT/build.gradle" ] && [ ! -f "$PROJECT/build.gradle.kts" ]; then
+            echo "Gradle build file is missing!"
+            exit 1
+          fi
+
           echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
-          echo "Gradle project: $PROJECT"
+          echo "Project directory: $PROJECT"
 
       - name: Verify source files
         shell: bash
         run: |
-          echo "Checking ShaderUniformLayout..."
+          echo "Checking project files..."
           find "$PROJECT" -name "ShaderUniformLayout.java" -print
-
-          echo "Checking BufferBuilderMixin..."
           find "$PROJECT" -name "BufferBuilderMixin.java" -print
 
-      - name: Grant execute permission
+      - name: Grant permission
         run: chmod +x "$PROJECT/gradlew"
 
-      - name: Show Java and Gradle versions
+      - name: Check Java and Gradle
         working-directory: ${{ env.PROJECT }}
         run: |
           java -version
           ./gradlew --version
 
-      - name: Build
+      - name: Build QuickClient
         working-directory: ${{ env.PROJECT }}
         run: ./gradlew clean build --no-daemon --stacktrace
 
-      - name: Collect JAR files
+      - name: Collect JAR
         shell: bash
         run: |
           set -e
           mkdir -p release
-          find "$PROJECT/build/libs" -maxdepth 1 -type f -name "*.jar" \
+
+          find "$PROJECT/build/libs" -maxdepth 1 -type f \
+            -name "*.jar" \
             ! -name "*-sources.jar" \
             ! -name "*-javadoc.jar" \
             -exec cp {} release/ \;
 
           if [ -z "$(ls -A release)" ]; then
-            echo "No JAR files were generated!"
+            echo "ERROR: No JAR generated!"
             exit 1
           fi
 
